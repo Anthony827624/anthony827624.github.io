@@ -68,7 +68,7 @@ x_t=(1-t)x_0+tx_1\label{interp}
 $$
 沿这条直线的速度是$u=\frac{dx_t}{dt}=x_1-x_0$，也就是由噪声端指向数据端。网络$v_\theta(x_t,t)$被训练去回归这个速度，这就是条件流匹配（Conditional Flow Matching, CFM）：
 $$
-\mathcal{L}_{\text{CFM}}(\theta)=\mathbb{E}_{t,x_0,x_1}\left[ \| v_\theta(x_t,t)-(x_1-x_0) \|^2 \right] \label{cfm_1}
+\mathcal{L}_{\text{CFM}}(\theta)=\mathbb{E}_{t,x_0,x_1}\left[ \| v_\theta(x_t,t)-(x_1-x_0) \|^2 \right] \label{cfm}
 $$
 训练好之后，从噪声出发，沿着ODE一路从$t=1$积分到$t=0$，即$dx_t=v_\theta(x_t,t)$，就得到一个样本。最简单的Euler离散化是：
 $$
@@ -215,7 +215,6 @@ $$
 2. **采样器绑定**：训练时必须使用这个特定的随机采样器，否则就没有逐步的似然。
 
 <details>
-
 <summary>展开证明：轨迹形式的策略梯度</summary>
 
 奖励只依赖终点$x_0$，而$x_0$的边缘分布由轨迹分布边缘化得到，所以
@@ -290,10 +289,220 @@ $\sigma_t=0$时它就退化为普通的Euler ODE步，即式$\eqref{euler}$。Fl
 
 在式$\eqref{sde}$中括号里多出来的那一项，其实有很直观的含义。在Rectified Flow中，$x_t+(1-t)v_\theta(x_t,t)$正好是模型对**初始噪声**$x_t$的预测，记为$\hat{x}_1$。所以式$\eqref{sde}$可以改写为：
 $$
-x_{t-\Delta t}=\underbrace{x_t-v_\theta\Delta t}_{\text{原来的ODE步}}-\underbrace{\frac{\sigma_t^2}{2t}\hat{x}_1\Delta t}_{\text{多去掉一点预测噪声}}
+x_{t-\Delta t}=\underbrace{x_t-v_\theta\Delta t}_{\text{原来的ODE步}}-\underbrace{\frac{\sigma_t^2}{2t}\hat{x}_1\Delta t}_{\text{多去掉一点预测噪声}}+\underbrace{\sigma_t\sqrt{\Delta t}\,\epsilon}_{\text{再加一点新噪声}} \label{sde-intuition}
 $$
 
+也就是说：**要额外加多少新噪声，就先额外去掉多少旧噪声**。一减一加之后，样本的分布保持不变，但每一步都有了随机性。这里$-\frac{\hat{x}_1}{t}$正是边缘分布的得分函数$\nabla{\log{p_t(x_t)}}$，所以这个修正项本质上是“沿得分方向多走一小步”，用来抵消扩散项把分布摊开的效果。
 
+<details>
+
+<summary>展开证明：为什么这个SDE步保持边缘分布</summary>
+
+**第一步：换成“生成时间”**。为了只用正向时间的Fokker-Planck方程，令$\tau=1-t$，$y_\tau:=x_{1-\tau}$，于是生成过程变成$\tau$从0到1的正向演化。原来的ODE变成了$\frac{dy_\tau}{d\tau}=-v_{1-\tau}(y_\tau)$，$y_{\tau}$的边缘密度为$q_\tau:=p_{1-\tau}$。由连续性方程：
+$$
+\partial_{\tau}q_\tau=\nabla\cdot(v_{1-\tau}q_{\tau})
+$$
+**第二步：构造同边缘的SDE**。考虑SDE $dy_{\tau}=f(y_\tau,\tau)d\tau+\sigma dW_r$，它的Fokker-Planck方程为：
+$$
+\partial_\tau q_\tau=-\nabla\cdot(f\;q_\tau)+\frac{\sigma^2}{2}\Delta q_\tau=-\nabla\cdot(f\;q_\tau)+\frac{\sigma^2}{2}\nabla\cdot(q_\tau\nabla{\log{q_\tau}})
+$$
+这里用了$\Delta q=\nabla\cdot(\nabla q)=\nabla(q\nabla{\log{q}})$。要让两个方程的右侧相同，只需要括号内的通量相等，即：
+$$
+-f\;q_\tau+\frac{\sigma^2}{2}q_\tau\nabla{\log{q_\tau}}=v_{1-\tau} q_\tau
+$$
+注意$\sigma$是任意的，所以有一整族 SDE 与原 ODE 同边缘。用 Euler–Maruyama 离散，步长$\Delta t$，并换回$x$和$t$的记号：
+$$
+x_{t-\Delta t} = x_t - v_t(x_t)\,\Delta t + \frac{\sigma_t^2}{2}\nabla\log p_t(x_t)\,\Delta t + \sigma_t\sqrt{\Delta t}\,\epsilon \notag
+$$
+**第三步：用速度场表示得分函数**。给定$x_0$时$x_t \sim \mathcal N\big((1-t)x_0,\, t^2 I\big)$，条件得分为$\nabla\log p_t(x_t\mid x_0) = -\frac{x_t - (1-t)x_0}{t^2} = -\frac{x_1}{t}$。边缘得分是条件得分的后验均值（因为$\nabla p_t(x) = \int p(x\mid x_0)\,\nabla\log p(x\mid x_0)\,p(x_0)\,\mathrm dx_0$，两边除以$p_t(x)$即得）：
+$$
+\nabla\log p_t(x_t) = \mathbb E\Big[-\frac{x_1}{t}\,\Big|\,x_t\Big] = -\frac{\mathbb E[x_1\mid x_t]}{t} \notag
+$$
+另一方面，由$x_0 = \frac{x_t - t\,x_1}{1-t}$，边缘速度场为：
+$$
+v_t(x_t) = \mathbb E[x_1 - x_0\mid x_t] = \mathbb E[x_1\mid x_t] - \frac{x_t - t\,\mathbb E[x_1\mid x_t]}{1-t} = \frac{\mathbb E[x_1\mid x_t] - x_t}{1-t} \notag
+$$
+所以$\mathbb E[x_1\mid x_t] = x_t + (1-t)\,v_t(x_t) =: \hat x_1$，从而$\nabla\log p_t(x_t) = -\frac{x_t + (1-t)v_t(x_t)}{t}$。代入上面的离散化，并用网络$v_\theta$代替$v_t$，即得式$\eqref{sde}$。
+
+需要注意的是，“同边缘”只在连续时间下严格成立，离散化总是会带来误差。
+
+</details>
+
+#### 2.1.2 每一步的策略、比值与KL
+
+由式$\eqref{sde}$，每一步的策略是一个各向同性高斯：
+$$
+\begin{aligned}
+\pi_\theta(x_{t-\Delta t}\mid x_t, c) &= \mathcal N\big(\mu_\theta(x_t, t),\; \sigma_t^2\,\Delta t\, I\big),\\
+\mu_\theta(x_t,t) &= x_t - \Big[v_\theta + \frac{\sigma_t^2}{2t}\big(x_t + (1-t)v_\theta\big)\Big]\Delta t
+\end{aligned} \label{s2-policy}
+$$
+新旧策略的方差相同，所以逐步比值只取决于均值之差：
+$$
+\log r_t(\theta) = -\frac{\|x_{t-\Delta t} - \mu_\theta\|^2 - \|x_{t-\Delta t} - \mu_{\theta_{\text{old}}}\|^2}{2\sigma_t^2\,\Delta t} \label{s2-ratio}
+$$
+与参考模型之间的 KL 散度也有闭式解：
+$$
+D_{\text{KL}}\big(\pi_\theta\,\|\,\pi_{\text{ref}}\big) = \frac{\Delta t}{2}\Big(\frac{\sigma_t(1-t)}{2t} + \frac{1}{\sigma_t}\Big)^2\big\|v_\theta(x_t,t) - v_{\text{ref}}(x_t,t)\big\|^2 \label{s2-kl}
+$$
+Flow-GRPO 的目标就是把这些逐步量代入 GRPO：对一组$G$张图、每张图的$T$个去噪步，计算截断后的$r_t^i(\theta)\,A_i$并求平均，再减去$\beta D_{\text{KL}}$。
+
+对于“用这个 SDE 采样”这件事，似然比是**精确**的，没有任何近似。代价是训练时必须使用这个随机采样器。式$\eqref{s2-kl}$还说明，KL 惩罚本质上就是一个按时间加权的速度场 MSE，实现起来很简单。
+
+<details>
+<summary>展开证明：KL的闭式解</summary>
+
+两个协方差相同的高斯$\mathcal N(\mu_1, s^2 I)$与$\mathcal N(\mu_2, s^2 I)$之间的 KL 散度为$\frac{\|\mu_1 - \mu_2\|^2}{2s^2}$。这里$s^2 = \sigma_t^2\Delta t$，而由式$\eqref{s2-policy}$：
+$$
+\mu_\theta - \mu_{\text{ref}} = -\Big(1 + \frac{\sigma_t^2(1-t)}{2t}\Big)\Delta t\,\big(v_\theta - v_{\text{ref}}\big) \notag
+$$
+所以
+$$
+D_{\text{KL}} = \frac{\big(1 + \frac{\sigma_t^2(1-t)}{2t}\big)^2\Delta t^2}{2\sigma_t^2\Delta t}\,\|v_\theta - v_{\text{ref}}\|^2 = \frac{\Delta t}{2}\Big(\frac{1}{\sigma_t} + \frac{\sigma_t(1-t)}{2t}\Big)^2\|v_\theta - v_{\text{ref}}\|^2 \notag
+$$
+即式$\eqref{s2-kl}$。
+
+</details>
+
+### 2.2 DanceGRPO：统一框架、规模化与工程细节
+
+DanceGRPO 与 Flow-GRPO 几乎同时出现，核心思路相同：把采样过程写成 SDE，再套 GRPO。它的贡献主要不在新的数学，而在于**统一**和**规模化**。
+
+**统一 diffusion 与 rectified flow**。DanceGRPO 指出，两种范式的采样步可以写成同一个形式：
+$$
+\tilde z_s = \tilde z_t + \text{网络输出}\cdot(\eta_s - \eta_t) \label{s2-dance-unify}
+$$
+对Rectified Flow，$\tilde z = z$，$\eta_t = t$；对$\epsilon$-预测的扩散模型，$\tilde z_t = \frac{z_t}{\alpha_t}$，$\eta_t = \frac{\sigma_t}{\alpha_t}$。它使用的SDE是$\mathrm dz_t = \big(u_t - \tfrac12\varepsilon_t^2\nabla\log p_t(z_t)\big)\mathrm dt + \varepsilon_t\,\mathrm dw$，得分函数由预测的干净样本给出。对Rectified Flow，这和式$\eqref{sde}$是同一个东西，只是噪声强度的参数化不同（DanceGRPO 默认$\varepsilon_t = 0.3$）。TempFlow-GRPO 的附录也指出了这一等价性。
+
+在这个统一框架下，DanceGRPO在Stable Diffusion、FLUX、HunyuanVideo、SkyReels-I2V四个模型上，覆盖了文生图、文生视频、图生视频三类任务，训练用的 prompt 都在一万条以上。之前的 DDPO、DPOK 一旦超出小数据集（例如不到 100 条 prompt）就不稳定，这是 DanceGRPO 想解决的问题。
+
+**最值得关注的是一些工程上的细节**：
+
+1.  **组内共享初始噪声**。这与Flow-GRPO相反。DanceGRPO发现，在视频生成中给同一prompt的样本分配不同的初始噪声，总会导致reward hacking和训练不稳定，所以默认让同组样本共享初始噪声。
+
+2. **只在部分timestep上算梯度**。随机抽取60%的步参与优化。消融实验发现，**最初30%的步**（高噪声段）对学习贡献最大，但只训练这一段又不如全程训练，说明后期的精修也需要照顾到。
+
+3. **多奖励时聚合优势，而不是聚合奖励**。不同奖励模型的尺度不同，DanceGRPO对每个奖励分别归一化后再相加：
+   $$
+   A_i = \sum_{k=1}^{K}\frac{r_i^k - \mu^k}{\sigma^k} \label{s2-multi-adv}
+   $$
+   只用HPS-v2.1训练会让图像变得“油腻”、不自然，加上CLIP score之后更自然。
+
+4. **不加KL**。作者发现去掉KL正则对性能影响不大，因此默认不用；同时截断范围$\epsilon$设得非常小（$10^{-4}$）。
+
+5. **CFG 的处理**。对FLUX、HunyuanVideo这类本身质量够高的模型，采样时直接关掉CFG；对SkyReels-I2V、Stable Diffusion 这类离不开 CFG 的模型，则必须同时优化条件和无条件两路输出，显存翻倍，并且每轮只做一次参数更新以保持稳定。
+
+6. **Best-of-N选样**。从更大的候选池（16、64、256 个）中选出奖励最高的8个和最低的8个来训练，能明显加快收敛，但采样成本也更高。
+
+**为什么要共享初始噪声？** 回到 1.4.1 节轨迹策略梯度的推导。轨迹似然里，初始噪声那一项$p(x_K)$与$\theta$无关，求梯度时就消失了。也就是说，**初始噪声造成的奖励差异，策略梯度是"解释不了"的**，它只会被错误地记到后面每一步的动作头上，变成梯度噪声。共享初始噪声之后，组内的奖励差异只来自 SDE 注入的随机性，信用分配干净得多。不过代价是组内的样本更相似，探索的范围变小了。
+
+### 2.3 MixGRPO：只在一个窗口内探索
+
+**问题**。Flow-GRPO 和 DanceGRPO 都在**每一步**使用 SDE。计算比值时，每个参与优化的步都要用$\pi_\theta$再做一次前向，开销与参与优化的步数成正比。DanceGRPO 的随机子集是一种折中，但 MixGRPO 发现，单纯减少子集大小会明显损害性能。
+
+**做法**。MixGRPO 定义一个区间$S$（一个连续的时间窗口），窗口内用 SDE 采样并参与优化，窗口外用 ODE 采样、不参与优化：
+$$
+x_{t-\Delta t} = \begin{cases} x_t - \Big[v_\theta + \dfrac{\sigma_t^2}{2t}\big(x_t + (1-t)v_\theta\big)\Big]\Delta t + \sigma_t\sqrt{\Delta t}\,\epsilon, & t\in S \\[2mm] x_t - v_\theta\,\Delta t, & t\notin S \end{cases} \label{s2-mix}
+$$
+GRPO 的目标也只在窗口内求平均：$\frac{1}{|S|}\sum_{t\in S}\min\big(r_t^i A_i,\ \operatorname{clip}(r_t^i)A_i\big)$。
+
+**为什么分布不变？** 有了 2.1.1 节的结论，这一点就很容易得到了：式$\eqref{sde}$对**任意** $\sigma_t \ge 0$都保持边缘分布，所以 MixGRPO 的混合采样器就等于取了一个分段的噪声强度：窗口内$\sigma_t = a\sqrt{t/(1-t)}$，窗口外$\sigma_t = 0$。窗口外的步是狄拉克转移，没有密度，自然也不进入比值和 KL 的计算。
+
+MixGRPO 也沿用了组内共享初始噪声。于是一组样本在窗口之前的轨迹完全相同，**所有差异都来自窗口内注入的噪声**。奖励差异因此只需要归因到窗口里的几步，而不是摊到全部几十步上。这和后面TempFlow-GRPO的"轨迹分叉"是同一个思想：**把随机性集中起来，信用分配就变干净了**。
+
+**滑动窗口**。窗口$W(l) = \{t_l, \dots, t_{l+w-1}\}$随训练推进而移动，由三个超参数控制：窗口大小$w$、每隔多少次迭代移动一次$\tau$、每次移动几步$s$。默认$w=4$、$\tau=25$、$s=1$。窗口从低信噪比（高噪声）端出发，逐渐滑向高信噪比端，相当于一个先定全局结构、再修局部细节的课程学习，作者把它类比为 RL 中的时间折扣。消融实验中，渐进式移动优于随机位置；而把窗口固定在最早几步也相当有竞争力，再次说明早期去噪步对优化的贡献不成比例得大。
+
+**MixGRPO-Flash：窗口外可以随便加速**。窗口外的步不需要算概率，所以可以换成高阶 ODE 求解器（二阶 DPM-Solver++）来减少采样步数。但有一个细节：**只能加速窗口之后的部分**。如果连窗口之前的 ODE 也一起加速，图像会丢失高频细节、颜色过饱和，而且随训练越来越严重。原因是窗口之前的那段 ODE 决定了进入窗口时的状态分布，这部分的误差会直接污染RL优化的对象。Flash版本把窗口固定在最开始（$l\equiv 0$），这样窗口之后几乎全部可以加速。
+
+除此以外还有两个实现细节：
+
+1. MixGRPO 的最新版本在窗口内用Coefficients-Preserving Sampling（CPS）替代式$\eqref{sde}$的 Euler–Maruyama离散：标准SDE离散在每一步注入的独立噪声偏多，会产生颗粒感的伪影，奖励模型可能因此偏爱低层纹理，CPS消除了这种伪影，各项指标都略有提升。
+2. 为了缓解后期的reward hacking，作者在推理时采用“混合推理”：前80%的去噪步（高噪声段）用RL后的模型，剩下的步换回原模型。
+
+### 2.4 TempFlow-GRPO：给每一步单独算
+
+TempFlow-GRPO先做了一个很有说服力的实验：沿ODE轨迹采样，**只在某一步**换成SDE，其余步都是确定性的。这样同组样本的奖励差异就只能归因于这一步。在SD3.5-M上统计PickScore的组内标准差，结果在最早几步（第0\~2步）最大，到最后几步（第6\~8步）几乎为零。
+
+也就是说，不同步的“探索价值”差别极大，而Flow-GRPO对所有步一视同仁。作者把这称为**时间均匀性**（temporal uniformity）假设，认为它是flow-based GRPO的主要瓶颈。TempFlow-GRPO针对它提出了三个改动：
+
+1. 轨迹分叉（trajectory branching）。上面那个实验本身就变成了训练方法：先用 ODE 走到第$k$步，在这一步做一次 SDE 采样，然后用 ODE 走完剩下的步。这个样本的奖励只归给第$k$步：
+   $$
+   R_k^i = R\Big(\operatorname{ODE}_{k-1}\big(\operatorname{SDE}(x_k^i, \epsilon^i)\big),\; c\Big) \label{s2-branch}
+   $$
+   因为所有随机性都集中在分叉点，奖励的方差、以及策略在这里的改进，都可以完全归因到第$k$步的动作上。这相当于**不训练任何过程奖励模型，就拿到了逐步的过程奖励**：用的仍然是终点奖励模型，只是把它的分数精确地记到了某一步上。
+
+2. 按噪声水平加权。作者发现，单步分叉得到的奖励标准差与该步的噪声水平$\sigma_t\sqrt{\Delta t}$高度相关。于是把每一步的策略损失乘以归一化后的噪声水平（权重的均值为 1）：
+   $$
+   \begin{aligned}
+   \mathcal J_{\text{policy}}(\theta) = \frac1G\sum_{i=1}^{G}\frac1T\sum_{t}\;&\operatorname{Norm}\big(\sigma_t\sqrt{\Delta t}\big)\\
+   &\cdot\min\Big(r_t^i(\theta)A_t^i,\;\operatorname{clip}\big(r_t^i(\theta), 1-\varepsilon, 1+\varepsilon\big)A_t^i\Big)
+   \end{aligned} \label{s2-temp-weight}
+   $$
+   我们把策略梯度展开会发现，**原版 Flow-GRPO 的梯度其实严重偏向低噪声的后期步**：
+   $$
+   \nabla_\theta\mathcal J = \sum_t \mathbb E\Big[\underbrace{\Big(\frac1a + \frac a2\Big)\sqrt{\frac{\Delta t\,(1-t)}{t}}}_{\text{尺度项}}\cdot\,\epsilon\, A_t\cdot\nabla_\theta v_\theta(x_t,t)\Big] \label{s2-scale}
+   $$
+   当$t\to 0$（数据端，后期步）时，$\sqrt{\frac{1-t}{t}}\to\infty$。也就是说，那些对图像内容影响最小的精修步，反而贡献了最大的梯度。乘上$\sigma_t\sqrt{\Delta t}\propto\sqrt{\frac{t}{1-t}}\,\sqrt{\Delta t}$之后，尺度项变成只与步长$\Delta t$成正比，各步的贡献就平衡了。
+
+   从直觉上来讲，后期步的梯度之所以会这么大，是因为后期步注入的噪声$\sigma_t\sqrt{\Delta t}$很小，策略是一个**方差极小的高斯**。对于这样的高斯，均值哪怕只移动一点点，样本的对数似然也会剧烈变化，所以$\nabla\log\pi$的量级$\propto \frac{1}{\sigma_t\sqrt{\Delta t}}$非常大。按噪声水平加权，恰好把这个$1/\sigma_t$抵消掉。
+
+   <details>
+
+   <summary>展开证明：逐步梯度的尺度项</summary>
+
+   由式$\eqref{s2-policy}$，$x_{t-\Delta t} = \mu_\theta + \sigma_t\sqrt{\Delta t}\,\epsilon$，所以
+   $$
+   \nabla_\theta\log\pi_\theta(x_{t-\Delta t}\mid x_t) = \frac{(x_{t-\Delta t} - \mu_\theta)^\top}{\sigma_t^2\Delta t}\nabla_\theta\mu_\theta = \frac{\epsilon^\top}{\sigma_t\sqrt{\Delta t}}\nabla_\theta\mu_\theta \notag
+   $$
+   而$\mu_\theta$对$\theta$的依赖只通过$v_\theta$：
+   $$
+   \nabla_\theta\mu_\theta = -\Big(1 + \frac{\sigma_t^2(1-t)}{2t}\Big)\Delta t\;\nabla_\theta v_\theta \notag
+   $$
+   （负号只改变方向记号，不影响尺度分析，下面省略。）两者相乘：
+   $$
+   \frac{\Delta t}{\sigma_t\sqrt{\Delta t}}\Big(1 + \frac{\sigma_t^2(1-t)}{2t}\Big) = \frac{\sqrt{\Delta t}}{\sigma_t} + \frac{\sigma_t\sqrt{\Delta t}\,(1-t)}{2t} \notag
+   $$
+
+   代入$\sigma_t = a\sqrt{\frac{t}{1-t}}$：
+   $$
+   \frac{\sqrt{\Delta t}}{\sigma_t} = \frac1a\sqrt{\frac{\Delta t(1-t)}{t}},\qquad \frac{\sigma_t\sqrt{\Delta t}(1-t)}{2t} = \frac a2\sqrt{\frac{\Delta t(1-t)}{t}} \notag
+   $$
+   相加即得式$\eqref{s2-scale}$中的尺度项$\big(\frac1a + \frac a2\big)\sqrt{\frac{1-t}{t}\Delta t}$。乘以权重$\sigma_t\sqrt{\Delta t} = a\sqrt{\frac{t}{1-t}}\sqrt{\Delta t}$后，尺度项变为$\big(1 + \frac{a^2}{2}\big)\Delta t$，只与步长有关。
+
+   **还剩下$\epsilon A_t$这一项**。TempFlow-GRPO进一步说明，在分叉设置下它在各步之间的量级也是一样的。设第$t$步注入的扰动$\delta = \sigma_t\sqrt{\Delta t}\,\epsilon$很小，对奖励做一阶展开$R(\delta)\approx R(0) + \delta^\top g_t$。于是组内均值约为$R(0)$，标准差约为$\sigma_t\sqrt{\Delta t}\,\|g_t\|$，归一化优势为
+   $$
+   A_t \approx \frac{\sigma_t\sqrt{\Delta t}\,\epsilon^\top g_t}{\sigma_t\sqrt{\Delta t}\,\|g_t\|} = \frac{\epsilon^\top g_t}{\|g_t\|},\qquad \mathbb E_\epsilon\big[\epsilon A_t\big] = \frac{\mathbb E[\epsilon\epsilon^\top]\,g_t}{\|g_t\|} = \frac{g_t}{\|g_t\|} \notag
+   $$
+   它的范数恒为 1，与$t$无关。所以加权之后，各步对总梯度的贡献只由$\Delta t$决定；若时间网格均匀（flow shift为1），各步贡献完全相等。
+
+   </details>
+
+3. 按种子分组（seed group）。分叉要求每一步有多次探索。TempFlow-GRPO让同一个prompt使用4个初始噪声，每个噪声分出6个分支，总组大小仍是24，与Flow-GRPO保持一致。优势在**共享同一初始噪声的6个分支内部**归一化。这正好是Flow-GRPO与DanceGRPO之争的折中：组里有多个种子，保留了探索的多样性；但优势只在同种子内比较，排除了初始噪声带来的干扰。
+
+**和 MixGRPO 的关系**。两者都是“把随机性集中到少数几步”。MixGRPO 在**训练时间**维度上推进：每个阶段在一个宽度为$w$的窗口里探索，窗口随训练逐渐后移。TempFlow-GRPO在**同一批样本**里展开：每个分支只在一个点上探索，但不同分支覆盖不同的步，再用噪声水平统一各步的梯度尺度。可以把 TempFlow-GRPO的分叉看成“宽度为 1、同时放在所有位置上”的窗口。
+
+### 2.5 小结：路线A的设计空间与天花板
+
+回到本节开头的四个设计选择，四篇工作的差异可以总结成一张表：
+
+|                  | Flow-GRPO         | DanceGRPO                        | MixGRPO                  | TempFlow-GRPO                   |
+| ---------------- | ----------------- | -------------------------------- | ------------------------ | ------------------------------- |
+| 在哪些步注入噪声 | 所有步            | 所有步                           | 滑动窗口内               | 每个分支只在一个分叉点          |
+| 在哪些步算梯度   | 所有步            | 随机 60% 的步                    | 窗口内的步               | 所有分叉点                      |
+| 每步的梯度权重   | 均匀              | 均匀                             | 均匀                     | 正比于噪声水平                  |
+| 组内初始噪声     | 各不相同          | 共享                             | 共享                     | 多种子 × 多分支，同种子内归一化 |
+| KL 正则          | 有                | 无                               | 有                       | 有                              |
+| 主要贡献         | 让路线 A 能跑起来 | 统一范式，扩展到视频与大规模训练 | 效率：少算步、高阶求解器 | 信用分配与梯度平衡              |
+
+这条演进线的主题很清楚：**从"每一步都随机、每一步都优化"，走向"把随机性和优化集中到真正重要的步上"**。MixGRPO和TempFlow-GRPO从不同方向证明了这件事，而且两者都发现，早期的高噪声步才是最值得优化的地方。
+
+不过，路线A有几个问题是这些改进解决不了的，我认为它们来自“去噪链 = MDP”这个表述本身：
+
+1. **绑定采样器**。训练时必须用特定的随机采样器，而SDE的离散化会引入额外的噪声伪影。MixGRPO不得不换用CPS，正说明了这一点。
+2. **似然比的尺度问题**。每一步都是方差很小的高斯，逐步的对数似然对参数非常敏感。TempFlow-GRPO揭示的梯度失衡只是其中一个表现。
+3. **与预训练目标脱节**。预训练优化的是FM损失，而路线A的RL阶段优化的是逐步的高斯似然，两者在形式上完全不同。
+
+第三点看起来只是形式上的差别，但AWM证明了它会带来实实在在的代价：路线A的目标**等价于在带噪声的目标上做FM**，因此梯度方差更大、收敛更慢。这就是下一节路线B的出发点。
 
 
 
